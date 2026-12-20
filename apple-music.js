@@ -9377,7 +9377,7 @@ https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced
     // ==================== LINE小手机跨脚本点歌联动接口 ====================
     targetWin.__qianQueueState=()=>STATE.isPlayingOnlineQueue&&STATE.onlineQueue?.id==='qian_home'?STATE.onlineQueue.currentIndex:-1;
 targetWin.__qianStartQueue=async (list,index)=>{
- if(!Array.isArray(list)||(list.length!==7&&list.length!==8)||!Number.isInteger(index)||!list[index])return false;
+ if(!Array.isArray(list)||(list.length<1||list.length>11)||!Number.isInteger(index)||!list[index])return false;
  const songs=list.map(t=>{
  if(!/^\d+$/.test(t.id))throw Error('歌曲编号错误');
  return {title:String(t.title),artist:String(t.artist),id:t.id,origNeteaseId:t.id,source:'netease',apiType:'netease',artists:[],cover:'',src:null,playlistName:'Turner · Between takes'}
