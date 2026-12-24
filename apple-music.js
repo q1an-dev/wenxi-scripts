@@ -9380,11 +9380,11 @@ targetWin.__qianStartQueue=async (list,index)=>{
  if(!Array.isArray(list)||(list.length<1||list.length>11)||!Number.isInteger(index)||!list[index])return false;
  const songs=list.map(t=>{
  if(!/^\d+$/.test(t.id))throw Error('歌曲编号错误');
- return {title:String(t.title),artist:String(t.artist),id:t.id,origNeteaseId:t.id,source:'netease',apiType:'netease',artists:[],cover:'',src:null,playlistName:'Turner · Between takes'}
+ return {title:String(t.title),artist:String(t.artist),id:t.id,origNeteaseId:t.id,source:'netease',apiType:'netease',artists:[],cover:'',src:null,playlistName:'播放队列'}
  });
  STATE.prewarmedNextIndex=null;
  if(!STATE.visible){STATE.visible=true;shell.classList.remove('force-hide');saveVisibleState()}
- await playOnlinePlaylistTrack('qian_home','Turner · Between takes',songs,index);
+ await playOnlinePlaylistTrack('qian_home','播放队列',songs,index);
  return true
 };
 targetWin.__appleIslandCloudSearch = async function(query){
