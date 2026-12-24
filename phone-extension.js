@@ -1,4 +1,4 @@
-// 小千 · 三端扩展 | 来源：春山慕的二改柏柏小手机
+// 三端扩展 | 来源：春山慕的二改柏柏小手机
 // Requires LINE Phone, Tavern Helper and the companion player for song search.
 (()=>{
 'use strict';
@@ -49,6 +49,52 @@ async function searchCloud(p){
  }catch(e){sendToIframe('cloudResult',{id,error:String(e.message||'搜索失败')})}finally{clearTimeout(timer)}
 }
 
+// Optional per-character override. Replaying history also handles swipe/delete.
+function pickAvatar(config,char,history){
+ if(!config||config.name!==char||!Array.isArray(config.avatars))return '';
+ const allowed=new Map();
+ for(const x of config.avatars){
+  if(typeof x?.label!=='string'||!/^https:\/\/[^\s"'<>]+$/i.test(x.url||''))continue;
+  allowed.set(x.label,x.url);
+ }
+ for(let i=history.length-1;i>=0;i--){
+  const row=history[i];
+  if(row.role!=='assistant'||row.is_hidden||(row.name&&row.name!==char))continue;
+  const body=String(row.message||'').replace(/<think(?:ing)?>[\s\S]*?(?:<\/think(?:ing)?>|$)|\x60\x60\x60[\s\S]*?\x60\x60\x60|<wine>[\s\S]*?<\/wine>/gi,'');
+  const commands=[...body.matchAll(/^\s*<!--\s*avatar:([^<>\r\n]{1,60}?)\s*-->\s*$/gm)];
+  for(const m of commands.reverse()){
+   const label=m[1].trim();
+   if(label==='default')return '';
+   if(allowed.has(label))return allowed.get(label);
+  }
+ }
+ return '';
+}
+// Only override the configured contact's rendered avatar, never edit contacts.
+function watchPortrait(document){
+ let original='',target='',changed=new Map();
+ function paint(){
+  for(const [img,prior] of changed){
+   if(!img.isConnected||img.getAttribute('src')!==target)changed.delete(img);
+  }
+  if(!original||!target||original===target)return;
+  for(const img of document.querySelectorAll('img[alt="头像"]')){
+   if(img.getAttribute('src')!==original)continue;
+   changed.set(img,original);img.setAttribute('src',target);
+  }
+ }
+ function reset(){
+  for(const [img,prior] of changed)if(img.getAttribute('src')===target)img.setAttribute('src',prior);
+  changed.clear();
+ }
+ const observer=new MutationObserver(paint);
+ observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['src']});
+ undo.push(()=>{observer.disconnect();reset()});
+ return (from,to)=>{
+  if(original===from&&target===to)return;
+  reset();original=from;target=to;paint();
+ };
+}
 async function processAllMessages(){
  if(!receive||disposed)return;
  const v=++version;
@@ -69,10 +115,13 @@ async function processAllMessages(){
  }
  const last=getLastMessageId();
  const history=last>=0?await getChatMessages('0-'+last):[];
+ const choice=pickAvatar(json('LINE手机-头像库'),char,history);
+ const contact=people.contacts?.find(x=>x.name===char)?.avatar||'';
+ const unique=contact&&contact!==people.userAvatar&&people.contacts.filter(x=>x.avatar===contact).length===1;
  const rows=history.flatMap(x=>cloudParse(String(x.message||'').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi,''),x.role==='user'));
  if(v!==version||disposed)return;
  runtime.settings.sendMode=/发送模式\s*=\s*append/.test(entry('LINE手机-基本设置'))?'append':'normal';
- sendToIframe('syncFromST',{cloudScope:char+'|'+ctx.chatId,stickers,cloudRows:rows,look:visual?.name===char?visual:null,charProfile:{name:char,avatar:people.contacts?.find(x=>x.name===char)?.avatar||''},userProfile:{name:user,avatar:people.userAvatar||''}});
+ sendToIframe('syncFromST',{cloudScope:char+'|'+ctx.chatId,stickers,cloudRows:rows,sourceAvatar:unique?contact:'',choice,look:visual?.name===char?(choice?{...visual,dm:choice,music:choice}:visual):null,charProfile:{name:char,avatar:choice||contact},userProfile:{name:user,avatar:people.userAvatar||''}});
  }catch(err){console.warn('三端扩展同步失败',err)}
 }
 function mount(document){
@@ -192,10 +241,13 @@ root.onclick=e=>{
 document.querySelectorAll('section>nav').forEach(n=>{
  const b=document.createElement('button');b.className='ncTab';b.innerHTML='<span style="font-size:21px;line-height:26px;color:#f33">♫</span>网易云';b.onclick=()=>show('chat');n.append(b)
 });
+const portrait=watchPortrait(document);
 receive=(action,p)=>{
  if(action==='cloudResult')return results(p);if(action==='cloudAck'){waiting=false;if(p.error)return alert(p.error);if(page==='chat'||page==='dm'){input.value='';input.oninput()}show(page==='dm'?'dm':page==='edit'?'notes':'chat');return}
  if(action!=='syncFromST')return;
  if(scope!==p.cloudScope){$('#ncProfile')?.remove();drafts={};scope=p.cloudScope;input.value='';input.oninput();page='chat';waiting=false;draft={}}
+ portrait(p.sourceAvatar,p.choice);
+ if(basePeer.avatar!==p.charProfile.avatar)$('#ncProfile')?.remove();
  stickers=p.stickers||[];me=p.userProfile;look=p.look;basePeer=p.charProfile;peer=basePeer;rows=p.cloudRows||[];
  if(!root.hidden&&['chat','notes','dm'].includes(page))show(page)
 };
