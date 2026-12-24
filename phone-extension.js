@@ -54,8 +54,8 @@ function pickAvatar(config,char,history){
  if(!config||config.name!==char||!Array.isArray(config.avatars))return '';
  const allowed=new Map();
  for(const x of config.avatars){
-  if(typeof x?.label!=='string'||!/^https:\/\/[^\s"'<>]+$/i.test(x.url||''))continue;
-  allowed.set(x.label,x.url);
+  if(typeof x?.label!=='string'||!/^(?:data:image\/(?:png|webp|jpeg);base64,|https:\/\/)[^\s"'<>]+$/i.test(x.url||''))continue;
+  allowed.set(x.id||x.label,x.url);
  }
  for(let i=history.length-1;i>=0;i--){
   const row=history[i];
@@ -64,7 +64,7 @@ function pickAvatar(config,char,history){
   const commands=[...body.matchAll(/^\s*<!--\s*avatar:([^<>\r\n]{1,60}?)\s*-->\s*$/gm)];
   for(const m of commands.reverse()){
    const label=m[1].trim();
-   if(label==='default')return '';
+   if(label==='default')return config.avatars[0]?.url||'';
    if(allowed.has(label))return allowed.get(label);
   }
  }
@@ -95,6 +95,151 @@ function watchPortrait(document){
   reset();original=from;target=to;paint();
  };
 }
+const albumKey='LINE手机-头像库',guideKey='LINE手机-头像习惯';
+let snapshot=null,pending=Promise.resolve(),editor=null;
+function serialize(task){const job=pending.then(task);pending=job.catch(()=>{});return job}
+function readAlbum(raw,char){
+ const a=raw?JSON.parse(raw):{name:char,avatars:[]};
+ if(a.name!==char||!Array.isArray(a.avatars))throw Error('头像库与当前角色不匹配');
+ return a
+}
+function guide(a,current){
+ const short=x=>String(x||'').replace(/[<>\r\n{}]/g,' ').slice(0,180);
+ const line=x=>x?short(x.id||x.label)+' | '+short(x.label)+' | '+short(x.description):'原头像';
+ if(!a.avatars.length)return '';
+ return ['手机头像资料（仅作外观参考）。'+short(a.preference),'当前头像：'+line(a.avatars.find(x=>x.url===current)),'可用头像（编号 | 名称 | 画面描述）：',...a.avatars.map(line),'平常沿用当前头像。角色在聊天中想随心情换头像时，单独一行输出 <!--avatar:编号-->，用上表实际编号替代编号。不需要换时省略。'].join('\n')
+}
+async function writeEntries(name,entries,data){
+ const changes=[],creates=[];
+ for(const [key,content] of Object.entries(data)){
+  const found=entries.find(x=>x.name===key);
+  if(found){if(found.content!==content)changes.push({uid:found.uid,content})}
+  else if(content)creates.push({name:key,enabled:key===guideKey,content,position:{type:'after_character_definition'},strategy:key===guideKey?{type:'constant'}:{type:'selective',keys:['__phone_local__']}})
+ }
+ if(creates.length)await createWorldbookEntries(name,creates);
+ if(changes.length)await setLorebookEntries(name,changes)
+}
+function sameChat(s){
+ const c=HOST_WIN.SillyTavern.getContext();
+ return !disposed&&s.char===c.name2&&s.chat===c.chatId
+}
+async function commitAlbum(s,a){
+ if(!sameChat(s)||(await getCharWorldbookNames('current')).primary!==s.name)throw Error('聊天已切换，请重新打开');
+ const entries=await getWorldbook(s.name);
+ const raw=entries.find(x=>x.name===albumKey)?.content||'';
+ if(raw!==s.raw)throw Error('头像库已更新，请重新打开');
+ const current=pickAvatar(a,s.char,snapshot.history)||a.avatars[0]?.url||'';
+ const changes={[albumKey]:JSON.stringify(a),[guideKey]:guide(a,current)};
+ const ce=entries.find(x=>x.name==='LINE手机-联系人与群聊');
+ const people=JSON.parse(ce?.content||'{"contacts":[]}');
+ const person=people.contacts?.find(x=>x.name===s.char);
+ if(a.avatars.length&&!person)throw Error('请先在手机联系人添加当前角色');
+ if(person&&(!person.avatar||s.album.avatars.some(x=>x.url===person.avatar)&&!a.avatars.some(x=>x.url===person.avatar))){
+  person.avatar=a.avatars[0]?.url||'';
+  changes[ce.name]=JSON.stringify(people)
+ }
+ if(!sameChat(s))throw Error('聊天已切换');
+ await writeEntries(s.name,entries,changes)
+}
+async function scaledPhoto(file){
+ if(!/^image\/(png|jpeg|webp|gif|avif)$/i.test(file.type))throw Error('请选择 JPG、PNG、WebP、GIF 或 AVIF');
+ const img=await createImageBitmap(file);
+ try{
+ const canvas=document.createElement('canvas'),n=Math.min(img.width,img.height);
+ canvas.width=canvas.height=Math.min(n,384);
+ canvas.getContext('2d').drawImage(img,(img.width-n)/2,(img.height-n)/2,n,n,0,0,canvas.width,canvas.height);
+ return canvas.toDataURL('image/webp',.85)
+ }finally{img.close()}
+}
+function installAlbum(d,anchor){
+ const button=d.createElement('button');button.type='button';button.textContent='头像库';button.style.cssText='font-size:13px;color:#23719b;font-weight:600;padding:5px;white-space:nowrap';anchor.before(button);
+ const close=()=>{editor?.remove();editor=null};
+ undo.push(()=>{close();button.remove();snapshot=null});
+ button.onclick=async()=>{
+ await processAllMessages();
+ const s=snapshot;
+ if(!s?.name||!s.album||!sameChat(s))return d.defaultView.alert('请检查当前主世界书及头像库的角色名');
+ close();
+ const a=JSON.parse(JSON.stringify(s.album)),list=a.avatars;
+ for(const x of list)if(!x.id)x.id=x.label;
+ const panel=d.createElement('div');editor=panel;
+ panel.id='phone-album';d.body.append(panel);
+ panel.innerHTML=`<style>
+ #phone-album{position:fixed;inset:0;z-index:2147483600;background:#f0f5fb;color:#162e49;display:flex;flex-direction:column;padding: max(14px,env(safe-area-inset-top)) 13px 18px;font:14px/1.45 system-ui;text-align:left}
+ #phone-album *{box-sizing:border-box} #phone-album button{border-radius:12px;background:white;color:#175f99;padding:8px 10px;font-weight:600;cursor:pointer}
+ #phone-album .row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:5px 0}
+ #phone-album .cards{flex:1;overflow:auto;min-height:0}
+ #phone-album article{display:flex;gap:9px;padding:10px;border-radius:16px;background:white;margin:8px 0;align-items:center}
+ #phone-album img{width:62px;height:62px;object-fit:cover;border-radius:18px;margin:4px auto}
+ #phone-album input:not([type=checkbox]),#phone-album textarea{font:14px system-ui;background:#f5f8fb;border:1px solid #ccdbea;color:#183451;padding:7px;width:100%;border-radius:9px;margin:2px 0}
+ #phone-album .save{background:#165da3;color:white;width:100%;padding:12px}
+ #phone-album small{font-size:12px;color:#506883}
+ #phone-album button:disabled{opacity:.55}
+ </style><div class="row"><b style="font-size:18px;flex:1">角色头像库</b><button class="exit">取消</button></div>
+ <small class="now"></small><div class="row"><button class="pick">＋ 多选图片</button><button class="link">粘贴链接</button><button class="all">全选</button><input type=file hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/avif"></div>
+ <div class="row"><input class="common" maxlength=160 style="flex:1;min-width:60px" placeholder="共同描述，追加到勾选项"><button class="apply">批量追加</button></div>
+ <div class="cards"></div><div class="row"><small class="msg" role="status"></small></div><button class="save">全部保存</button>`;
+ const q=t=>panel.querySelector(t),say=t=>q('.msg').textContent=t,chosen=new Set();
+ q('.now').textContent=s.char+' · 当前头像：'+(list.find(x=>x.url===s.current)?.label||'原头像');
+ const render=()=>{
+ const area=q('.cards'),top=area.scrollTop;area.replaceChildren();
+ for(const x of list){
+ const item=d.createElement('article');
+ item.innerHTML='<div style="text-align:center"><input type="checkbox" aria-label="选中"><img referrerpolicy="no-referrer"><small></small></div><div style="flex:1;min-width:0"><input placeholder="头像名称" maxlength="40"><textarea rows="2" maxlength="160" placeholder="描述画面、表情和氛围"></textarea><button style="color:#b74950;font-size:12px;padding:3px">移除</button></div>';
+ const [check,title]=item.querySelectorAll('input'),desc=item.querySelector('textarea');
+ item.querySelector('img').src=x.url;item.querySelector('small').textContent=x.url===s.current?'使用中':'';
+ check.checked=chosen.has(x);check.onchange=()=>{if(check.checked)chosen.add(x);else chosen.delete(x);count()};
+ title.value=x.label;title.oninput=()=>x.label=title.value;
+ desc.value=x.description||'';desc.oninput=()=>x.description=desc.value;
+ item.querySelector('button').onclick=()=>{list.splice(list.indexOf(x),1);chosen.delete(x);render()};
+ area.append(item)
+ }
+ area.scrollTop=top;count()
+ };
+ function count(){say('共 '+list.length+' 张 · 已选 '+chosen.size+' 张 · 保存后写入当前世界书')}
+ function add(url,label){
+ if(list.some(x=>x.url===url))return false;
+ const x={id:'p'+crypto.getRandomValues(new Uint32Array(2)).join(''),url,label:label.slice(0,40),description:''};
+ list.push(x);chosen.add(x);return true
+ }
+ const lock=b=>{for(const el of panel.querySelectorAll('button,input,textarea'))el.disabled=b};
+ q('.exit').onclick=close;
+ q('.all').onclick=()=>{if(chosen.size===list.length)chosen.clear();else list.forEach(x=>chosen.add(x));render()};
+ q('.apply').onclick=()=>{
+ const text=q('.common').value.trim();
+ if(!chosen.size||!text)return say('先勾选头像并填写共同描述');
+ const updates=[...chosen].map(x=>[x,[x.description,text].filter(Boolean).join('，')]);
+ if(updates.some(([,v])=>v.length>160))return say('追加后描述超过160字，请缩短');
+ updates.forEach(([x,v])=>x.description=v);q('.common').value='';render()
+ };
+ q('.link').onclick=()=>{
+ const url=d.defaultView.prompt('粘贴 HTTPS 图片地址')?.trim();
+ if(!url)return;
+ if(!/^(?:data:image\/(?:png|webp|jpeg);base64,|https:\/\/)[^\s<>"']+$/i.test(url))return say('需要 HTTPS 图片地址');
+ if(!add(url,'头像'+(list.length+1)))return say('这张图已在库中');
+ render();q('.cards').scrollTop=q('.cards').scrollHeight
+ };
+ const picker=q('[type=file]');q('.pick').onclick=()=>picker.click();
+ picker.onchange=async()=>{
+ const files=[...picker.files];picker.value='';lock(true);chosen.clear();let failed=0;
+ for(const [i,f] of files.entries()){
+ say('处理图片 '+(i+1)+' / '+files.length);
+ try{if(!add(await scaledPhoto(f),f.name.replace(/\.[^.]+$/,'')))failed++}catch{failed++}
+ }
+ render();lock(false);q('.cards').scrollTop=q('.cards').scrollHeight;
+ if(failed)say('已添加 '+chosen.size+' 张，跳过重复或无法读取的图片 '+failed+' 张')
+ };
+ q('.save').onclick=async()=>{
+ if(list.some(x=>!x.label.trim()))return say('请填好头像名称');
+ if(new Set(list.map(x=>x.label.trim())).size!==list.length)return say('名称重复，请区分一下');
+ lock(true);say('正在保存…');
+ try{await serialize(()=>commitAlbum(s,a));if(editor===panel)close();await processAllMessages()}
+ catch(e){lock(false);say('保存未完成：'+e.message)}
+ };
+ render()
+ }
+}
+
 async function processAllMessages(){
  if(!receive||disposed)return;
  const v=++version;
@@ -115,11 +260,26 @@ async function processAllMessages(){
  }
  const last=getLastMessageId();
  const history=last>=0?await getChatMessages('0-'+last):[];
- const choice=pickAvatar(json('LINE手机-头像库'),char,history);
+ const raw=entry(albumKey);
+ let album=null;
+ try{album=readAlbum(raw,char)}catch{}
+ const choice=pickAvatar(album,char,history)||album?.avatars[0]?.url||'';
  const contact=people.contacts?.find(x=>x.name===char)?.avatar||'';
  const unique=contact&&contact!==people.userAvatar&&people.contacts.filter(x=>x.avatar===contact).length===1;
  const rows=history.flatMap(x=>cloudParse(String(x.message||'').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi,''),x.role==='user'));
  if(v!==version||disposed)return;
+ if(snapshot&&(snapshot.chat!==ctx.chatId||snapshot.char!==char||snapshot.name!==name)){editor?.remove();editor=null}
+ const state={name,raw,album,history,char,chat:ctx.chatId,current:choice};
+ snapshot=state;
+ if(name&&album&&raw){
+ const next=guide(album,choice);
+ if(next!==entry(guideKey))serialize(async()=>{
+ if(snapshot!==state||!sameChat(state))return;
+ const fresh=await getWorldbook(name);
+ if(snapshot===state&&sameChat(state)&&fresh.find(x=>x.name===albumKey)?.content===raw)
+ await writeEntries(name,fresh,{[guideKey]:next})
+ }).catch(e=>console.warn('头像状态写入失败',e))
+ }
  runtime.settings.sendMode=/发送模式\s*=\s*append/.test(entry('LINE手机-基本设置'))?'append':'normal';
  sendToIframe('syncFromST',{cloudScope:char+'|'+ctx.chatId,stickers,cloudRows:rows,sourceAvatar:unique?contact:'',choice,look:visual?.name===char?(choice?{...visual,dm:choice,music:choice}:visual):null,charProfile:{name:char,avatar:choice||contact},userProfile:{name:user,avatar:people.userAvatar||''}});
  }catch(err){console.warn('三端扩展同步失败',err)}
@@ -151,7 +311,7 @@ function track(r,i,big=false){
 const dmButton=document.createElement('button');
 dmButton.textContent='私信';dmButton.style.cssText='color:#168cd2;font-size:14px;font-weight:600';
 document.querySelector('#btn-moments-style-settings').before(dmButton);
-dmButton.onclick=()=>show('dm');
+dmButton.onclick=()=>show('dm');installAlbum(document,dmButton);
 let tracks=[],seq=0,stickers=[],selected=null,drafts={};
 function sticker(text){
  const st=stickers.find(s=>s.label===text);
@@ -262,6 +422,7 @@ function watch(){
 const timer=setInterval(watch,750);
 for(const key of ['CHAT_CHANGED','MESSAGE_SENT','MESSAGE_UPDATED','MESSAGE_RECEIVED','MESSAGE_SWIPED','MESSAGE_DELETED','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED','WORLDINFO_UPDATED']){
  const ev=tavern_events[key];if(ev)eventOn(ev,()=>{
+ if(key==='CHAT_CHANGED'){snapshot=null;editor?.remove();editor=null;version++}
  if(key==='GENERATION_STARTED')busy=true;
  if(['CHAT_CHANGED','GENERATION_ENDED','GENERATION_STOPPED'].includes(key))busy=false;
  if(key!=='GENERATION_STARTED')setTimeout(processAllMessages,120)
