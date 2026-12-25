@@ -16,7 +16,7 @@ async function dispatchToSillyTavern(text){
 }
 function cloudParse(s,mine){
  const items=[];
- for(const m of s.matchAll(/^[ \t]*(?:[-*>] *)?【推特(私信|表情)】([^\r\n]+)/gm)){
+ for(const m of s.matchAll(/^[ \t]*(?:[-*>] *)?【(?:推特|ins|Instagram)(私信|表情)】([^\r\n]+)/gm)){
  const text=m[2].trim();if(text)items.push({dm:true,mine,text,sticker:m[1]==='表情'})
  }
  for(const m of s.matchAll(/^[ \t]*(?:[-*>] *)?【云(私信|单曲|笔记)】([^\r\n]+)/gm)){
@@ -35,7 +35,7 @@ function cloudSend(p){
  const clean=v=>String(v||'').replace(/[\r\n]+/g,'↵').replace(/[|｜]/g,'·').replace(/</g,'＜');
  const id=/^\d+$/.test(p.cloudId)?p.cloudId:'';
  const line=p.dm?(p.sticker?'【推特表情】':'【推特私信】')+clean(p.text):p.note?'【云笔记】'+[p.title,p.text,p.song,p.artist,id].map(clean).join('｜'):p.song?'【云单曲】'+clean(p.song)+'｜'+clean(p.artist)+'｜'+id:'【云私信】'+clean(p.text);
- const rule=p.dm?'（当前是推特私信。只扮演对方，逐条以【推特私信】开头。表情包单独写【推特表情】表情包名，仅使用已有表情包。不要发公开推文。）':'（网易云模拟：只扮演当前角色。每条回复独占一行，以【云私信】开头，分享歌用【云单曲】歌名｜歌手，发笔记用【云笔记】标题｜正文｜歌名｜歌手。允许纯文字笔记。不用表情包或微信标签。）';
+ const rule=p.dm?'（当前是Instagram私信，沿用推特私信格式。只扮演对方，逐条以【推特私信】开头。表情包单独写【推特表情】表情包名，仅使用已有表情包。不要发公开推文。）':'（网易云模拟：只扮演当前角色。每条回复独占一行，以【云私信】开头，分享歌用【云单曲】歌名｜歌手，发笔记用【云笔记】标题｜正文｜歌名｜歌手。允许纯文字笔记。不用表情包或微信标签。）';
  dispatchToSillyTavern(line+'\n'+rule).then(()=>{ack('');if(!append)setTimeout(()=>processAllMessages(),450)}).catch(()=>ack('发送失败，请重试'));
 }
 
@@ -50,7 +50,7 @@ async function searchCloud(p){
 }
 
 // Optional per-character override. Replaying history also handles swipe/delete.
-function pickAvatar(config,char,history){
+function pickAvatar(config,char,history,platform='wx'){
  if(!config||config.name!==char||!Array.isArray(config.avatars))return '';
  const allowed=new Map();
  for(const x of config.avatars){
@@ -61,10 +61,13 @@ function pickAvatar(config,char,history){
   const row=history[i];
   if(row.role!=='assistant'||row.is_hidden||(row.name&&row.name!==char))continue;
   const body=String(row.message||'').replace(/<think(?:ing)?>[\s\S]*?(?:<\/think(?:ing)?>|$)|\x60\x60\x60[\s\S]*?\x60\x60\x60|<wine>[\s\S]*?<\/wine>/gi,'');
-  const commands=[...body.matchAll(/^\s*<!--\s*avatar:([^<>\r\n]{1,60}?)\s*-->\s*$/gm)];
+  const commands=[...body.matchAll(/^\s*<!--\s*avatar:([^<>\r\n]{1,100}?)\s*-->\s*$/gm)];
   for(const m of commands.reverse()){
-   const label=m[1].trim();
-   if(label==='default')return config.avatars[0]?.url||'';
+   const raw=m[1].trim(),prefix=raw.match(/^(wx|ins):/);
+   if((prefix?.[1]||'wx')!==platform)continue;
+   const label=raw.slice(prefix?.[0].length||0);
+   if(config.accounts?.[platform]?.chat===HOST_WIN.SillyTavern.getContext().chatId&&config.accounts[platform].since>i)continue;
+   if(label==='default')return '';
    if(allowed.has(label))return allowed.get(label);
   }
  }
@@ -72,28 +75,30 @@ function pickAvatar(config,char,history){
 }
 // Only override the configured contact's rendered avatar, never edit contacts.
 function watchPortrait(document){
- let original='',target='',changed=new Map();
- function paint(){
-  for(const [img,prior] of changed){
-   if(!img.isConnected||img.getAttribute('src')!==target)changed.delete(img);
-  }
-  if(!original||!target||original===target)return;
-  for(const img of document.querySelectorAll('img[alt="头像"]')){
-   if(img.getAttribute('src')!==original)continue;
-   changed.set(img,original);img.setAttribute('src',target);
-  }
- }
+ let state=null;const changed=new Map(),labels=new Map();
  function reset(){
-  for(const [img,prior] of changed)if(img.getAttribute('src')===target)img.setAttribute('src',prior);
-  changed.clear();
+  for(const [img,[old,next]] of changed)if(img.getAttribute('src')===next)img.setAttribute('src',old);
+  for(const [node,[old,next]] of labels)if(node.textContent===next)node.textContent=old;
+  changed.clear();labels.clear()
  }
- const observer=new MutationObserver(paint);
- observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['src']});
- undo.push(()=>{observer.disconnect();reset()});
- return (from,to)=>{
-  if(original===from&&target===to)return;
-  reset();original=from;target=to;paint();
- };
+ function paint(){
+  if(!state)return;
+  const [original,wx,ins,real,wn,iname]=state;
+  for(const map of [changed,labels])for(const node of map.keys())if(!node.isConnected)map.delete(node);
+  if(original)for(const img of document.querySelectorAll('img[alt="头像"]')){
+   const target=img.closest('#view-moments')?ins:wx;
+   if(!target||target===original||img.getAttribute('src')!==original)continue;
+   changed.set(img,[original,target]);img.setAttribute('src',target)
+  }
+  for(const n of document.querySelectorAll('#chat-header-title,#chats-list-container span.font-semibold.truncate,#view-home div.font-medium.truncate,#view-moments span.font-bold.truncate')){
+   const alias=n.closest('#view-moments')?iname:wn;
+   if(alias&&alias!==real&&!n.childElementCount&&n.textContent===real){labels.set(n,[real,alias]);n.textContent=alias}
+  }
+ }
+ const obs=new MutationObserver(paint);
+ obs.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['src']});
+ undo.push(()=>{obs.disconnect();reset()});
+ return (...args)=>{if(state&&state.every((v,i)=>v===args[i]))return;reset();state=args;paint()}
 }
 const albumKey='LINE手机-头像库',guideKey='LINE手机-头像习惯';
 let snapshot=null,pending=Promise.resolve(),editor=null;
@@ -103,11 +108,19 @@ function readAlbum(raw,char){
  if(a.name!==char||!Array.isArray(a.avatars))throw Error('头像库与当前角色不匹配');
  return a
 }
+function portraits(a,history){
+ const result={};
+ for(const k of ['wx','ins']){
+ const acct=a?.accounts?.[k]||{};
+ result[k]=a?(pickAvatar(a,a.name,history,k)||a.avatars.find(x=>(x.id||x.label)===acct.avatar)?.url||a.avatars[0]?.url||''):''
+ }
+ return result
+}
 function guide(a,current){
  const short=x=>String(x||'').replace(/[<>\r\n{}]/g,' ').slice(0,180);
  const line=x=>x?short(x.id||x.label)+' | '+short(x.label)+' | '+short(x.description):'原头像';
- if(!a.avatars.length)return '';
- return ['手机头像资料（仅作外观参考）。'+short(a.preference),'当前头像：'+line(a.avatars.find(x=>x.url===current)),'可用头像（编号 | 名称 | 画面描述）：',...a.avatars.map(line),'平常沿用当前头像。角色在聊天中想随心情换头像时，单独一行输出 <!--avatar:编号-->，用上表实际编号替代编号。不需要换时省略。'].join('\n')
+ const info=k=>{const p=a.accounts?.[k]||{};return (k==='wx'?'微信':'Instagram')+' · 昵称 '+short(p.nick||a.name)+' · ID '+short(p.handle||'未设置')+' · 当前头像：'+line(a.avatars.find(x=>x.url===current[k]))};
+ return ['手机资料。'+short(a.preference),info('wx'),info('ins'),a.avatars.length?['共用头像库（编号 | 名称 | 描述）',...a.avatars.map(line),'平常沿用各自头像。想换时单独一行输出 <!--avatar:wx:编号--> 或 <!--avatar:ins:编号-->，替换为实际编号。只改变指定平台。'].join('\n'):''].join('\n')
 }
 async function writeEntries(name,entries,data){
  const changes=[],creates=[];
@@ -128,7 +141,7 @@ async function commitAlbum(s,a){
  const entries=await getWorldbook(s.name);
  const raw=entries.find(x=>x.name===albumKey)?.content||'';
  if(raw!==s.raw)throw Error('头像库已更新，请重新打开');
- const current=pickAvatar(a,s.char,snapshot.history)||a.avatars[0]?.url||'';
+ const current=portraits(a,snapshot.history);
  const changes={[albumKey]:JSON.stringify(a),[guideKey]:guide(a,current)};
  const ce=entries.find(x=>x.name==='LINE手机-联系人与群聊');
  const people=JSON.parse(ce?.content||'{"contacts":[]}');
@@ -180,14 +193,32 @@ function installAlbum(d,anchor){
  <div class="row"><input class="common" maxlength=160 style="flex:1;min-width:60px" placeholder="共同描述，追加到勾选项"><button class="apply">批量追加</button></div>
  <div class="cards"></div><div class="row"><small class="msg" role="status"></small></div><button class="save">全部保存</button>`;
  const q=t=>panel.querySelector(t),say=t=>q('.msg').textContent=t,chosen=new Set();
- q('.now').textContent=s.char+' · 当前头像：'+(list.find(x=>x.url===s.current)?.label||'原头像');
+ a.accounts??={};
+ const display=q('.now');
+ for(const k of ['wx','ins']){
+  const r=a.accounts[k]??={nick:s.char,handle:''};
+  const row=d.createElement('div');row.className='row';
+  row.innerHTML='<strong></strong><input style="flex:1;min-width:0" maxlength=32 placeholder="昵称"><input style="flex:1;min-width:0" maxlength=50 placeholder="ID">';
+  row.querySelector('strong').textContent=k==='wx'?'微信':'ins';
+  const [nick,id]=row.querySelectorAll('input');nick.value=r.nick||'';id.value=r.handle||'';
+  nick.setAttribute('aria-label',k+' 昵称');id.setAttribute('aria-label',k+' ID');
+  nick.oninput=()=>r.nick=nick.value.trim();id.oninput=()=>r.handle=id.value.trim().replace(/^@/,'');
+  display.before(row)
+ }
+ display.textContent='共用图库 · 点下方平台按钮设置各自头像';
  const render=()=>{
- const area=q('.cards'),top=area.scrollTop;area.replaceChildren();
+ const selected=portraits(a,s.history);const area=q('.cards'),top=area.scrollTop;area.replaceChildren();
  for(const x of list){
  const item=d.createElement('article');
  item.innerHTML='<div style="text-align:center"><input type="checkbox" aria-label="选中"><img referrerpolicy="no-referrer"><small></small></div><div style="flex:1;min-width:0"><input placeholder="头像名称" maxlength="40"><textarea rows="2" maxlength="160" placeholder="描述画面、表情和氛围"></textarea><button style="color:#b74950;font-size:12px;padding:3px">移除</button></div>';
  const [check,title]=item.querySelectorAll('input'),desc=item.querySelector('textarea');
- item.querySelector('img').src=x.url;item.querySelector('small').textContent=x.url===s.current?'使用中':'';
+ item.querySelector('img').src=x.url;
+ for(const k of ['wx','ins']){
+ const set=d.createElement('button');set.textContent=(selected[k]===x.url?'✓ ':'')+(k==='wx'?'微信':'ins');set.className='set-'+k;
+ set.style.cssText='padding:4px 7px;font-size:12px;background:'+(selected[k]===x.url?'#d0eaff':'#eef2f6');
+ set.onclick=()=>{a.accounts[k].avatar=x.id;a.accounts[k].chat=s.chat;a.accounts[k].since=s.history.length;render()};
+ item.lastElementChild.append(set)
+ }
  check.checked=chosen.has(x);check.onchange=()=>{if(check.checked)chosen.add(x);else chosen.delete(x);count()};
  title.value=x.label;title.oninput=()=>x.label=title.value;
  desc.value=x.description||'';desc.oninput=()=>x.description=desc.value;
@@ -263,16 +294,16 @@ async function processAllMessages(){
  const raw=entry(albumKey);
  let album=null;
  try{album=readAlbum(raw,char)}catch{}
- const choice=pickAvatar(album,char,history)||album?.avatars[0]?.url||'';
+ const current=portraits(album,history),choice=current.wx,accounts=album?.accounts||{};
  const contact=people.contacts?.find(x=>x.name===char)?.avatar||'';
  const unique=contact&&contact!==people.userAvatar&&people.contacts.filter(x=>x.avatar===contact).length===1;
  const rows=history.flatMap(x=>cloudParse(String(x.message||'').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi,''),x.role==='user'));
  if(v!==version||disposed)return;
  if(snapshot&&(snapshot.chat!==ctx.chatId||snapshot.char!==char||snapshot.name!==name)){editor?.remove();editor=null}
- const state={name,raw,album,history,char,chat:ctx.chatId,current:choice};
+ const state={name,raw,album,history,char,chat:ctx.chatId,current,visual};
  snapshot=state;
  if(name&&album&&raw){
- const next=guide(album,choice);
+ const next=guide(album,current);
  if(next!==entry(guideKey))serialize(async()=>{
  if(snapshot!==state||!sameChat(state))return;
  const fresh=await getWorldbook(name);
@@ -281,7 +312,7 @@ async function processAllMessages(){
  }).catch(e=>console.warn('头像状态写入失败',e))
  }
  runtime.settings.sendMode=/发送模式\s*=\s*append/.test(entry('LINE手机-基本设置'))?'append':'normal';
- sendToIframe('syncFromST',{cloudScope:char+'|'+ctx.chatId,stickers,cloudRows:rows,sourceAvatar:unique?contact:'',choice,look:visual?.name===char?(choice?{...visual,dm:choice,music:choice}:visual):null,charProfile:{name:char,avatar:choice||contact},userProfile:{name:user,avatar:people.userAvatar||''}});
+ sendToIframe('syncFromST',{cloudScope:char+'|'+ctx.chatId,stickers,cloudRows:rows,sourceAvatar:unique?contact:'',choice,ins:current.ins,accounts,look:(current.ins||accounts.ins||visual?.name===char)?{...(visual?.name===char?visual:{}),insNick:accounts.ins?.nick||char,handle:accounts.ins?.handle||'',dm:current.ins||visual?.dm||contact}:null,charProfile:{name:char,avatar:choice||contact},userProfile:{name:user,avatar:people.userAvatar||''}});
  }catch(err){console.warn('三端扩展同步失败',err)}
 }
 function mount(document){
@@ -291,7 +322,7 @@ function mount(document){
  const button=document.querySelector('#btn-moments-style-settings');
  const rename=(el,label)=>{if(!el)return;const old=el.textContent;el.textContent=label;undo.push(()=>el.textContent=old)};
  for(const el of document.querySelectorAll('[data-tab="chats"] span,#view-chats h1'))rename(el,'微信');
- for(const el of document.querySelectorAll('[data-tab="moments"] span,#moments-header-feed>div:first-of-type'))rename(el,'推特');
+ for(const el of document.querySelectorAll('[data-tab="moments"] span,#moments-header-feed>div:first-of-type'))rename(el,'Instagram');
  for(const el of document.querySelectorAll('#view-chat span,#view-chat h3'))if(el.textContent==='LINE 贴图')rename(el,'微信表情');
  function bridge(action,payload){
  if(action==='playMusicInIsland'){
@@ -309,7 +340,7 @@ function track(r,i,big=false){
  return '<button class="track '+(big?'big':'')+'" data-n="play" data-i="'+i+'"><span class="cover" style="background:radial-gradient(circle,#202135 12%,transparent 13%),linear-gradient(140deg,hsl('+hue+' 50% 58%),#17182d)">'+(/^https:\/\//.test(r.cover||'')?'<img style="grid-area:1/1;width:100%;height:100%;object-fit:cover;border-radius:6px" referrerpolicy="no-referrer" src="'+esc(r.cover)+'" onerror="this.remove()">':'')+'<span style="grid-area:1/1;text-shadow:0 1px 5px #000">▷</span></span><span><b>'+esc(r.song)+'</b><small>单曲 · '+esc(r.artist)+'</small></span></button><div class="actions"><button data-n="forward" data-i="'+i+'">转发私信</button><button data-n="quote" data-i="'+i+'">写笔记</button></div>'
 }
 const dmButton=document.createElement('button');
-dmButton.textContent='私信';dmButton.style.cssText='color:#168cd2;font-size:14px;font-weight:600';
+dmButton.textContent='ins 私信';dmButton.style.cssText='color:#168cd2;font-size:14px;font-weight:600';
 document.querySelector('#btn-moments-style-settings').before(dmButton);
 dmButton.onclick=()=>show('dm');installAlbum(document,dmButton);
 let tracks=[],seq=0,stickers=[],selected=null,drafts={};
@@ -332,7 +363,7 @@ function search(){
 
 function show(next){
  drafts[page]=input.value;input.value=drafts[next]||'';input.oninput();
- const dm=next==='dm';peer=look?{name:look.nick,avatar:dm?look.dm:look.music}:basePeer;root.classList.toggle('dm',dm);
+ const dm=next==='dm';peer=look?{name:dm?look.insNick:(look.nick||basePeer.name),avatar:dm?look.dm:look.music}:basePeer;root.classList.toggle('dm',dm);
  $('[data-n=music]').hidden=dm;
  $('[data-n=emoji]').textContent=dm?'贴图':'☺';
  $('[data-n=emoji]').style.fontSize=dm?'14px':'24px';
@@ -344,7 +375,7 @@ function show(next){
  const chat=dm||page==='chat',notes=page==='notes',edit=page==='edit';
  list.className=chat?'chat':'';
  $('footer').hidden=!chat;$('#ncBar').hidden=!notes;
- $('#ncTitle').innerHTML=dm?esc(peer.name||'私信')+'<small>推特 · 私信</small>':chat?esc(peer.name||'私信')+'<small>网易云音乐 · 私信</small>':notes?'关注 · 笔记':edit?'写笔记':'分享单曲';
+ $('#ncTitle').innerHTML=dm?esc(peer.name||'私信')+'<small>Instagram · 私信</small>':chat?esc(peer.name||'私信')+'<small>网易云音乐 · 私信</small>':notes?'关注 · 笔记':edit?'写笔记':'分享单曲';
  $('[data-n=switch]').textContent=dm?'关闭':chat?'笔记':notes?'私信':'取消';
  if(chat||notes){
  list.innerHTML=rows.map((r,i)=>{
@@ -371,7 +402,7 @@ const faces=emoji.innerHTML;$('#ncTitle').onclick=()=>{
  if(!look||!['chat','dm','notes'].includes(page))return;
  const box=document.createElement('div');
  box.style.cssText='position:absolute;inset:0;background:#0007;display:grid;place-items:center;z-index:99;padding:16px';
- box.innerHTML='<div style="width:100%;border-radius:20px;background:white;text-align:center;overflow:hidden;padding-bottom:24px"><img referrerpolicy="no-referrer" src="'+esc(look.bg)+'" style="height:148px;width:100%;object-fit:cover"><img referrerpolicy="no-referrer" src="'+esc(peer.avatar)+'" style="position:relative;margin:-39px auto 10px;width:78px;height:78px;border:3px solid white;border-radius:50%;object-fit:cover"><b>'+esc(peer.name)+'</b><small>点击返回</small></div>';
+ box.innerHTML='<div style="width:100%;border-radius:20px;background:white;text-align:center;overflow:hidden;padding-bottom:24px"><img referrerpolicy="no-referrer" src="'+esc(look.bg)+'" style="height:148px;width:100%;object-fit:cover"><img referrerpolicy="no-referrer" src="'+esc(peer.avatar)+'" style="position:relative;margin:-39px auto 10px;width:78px;height:78px;border:3px solid white;border-radius:50%;object-fit:cover"><b>'+esc(peer.name)+'</b>'+(page==='dm'&&look.handle?'<div>@'+esc(look.handle)+'</div>':'')+'<small>点击返回</small></div>';
  box.onclick=()=>box.remove();box.id='ncProfile';root.append(box)
 };
 root.onclick=e=>{
@@ -406,8 +437,8 @@ receive=(action,p)=>{
  if(action==='cloudResult')return results(p);if(action==='cloudAck'){waiting=false;if(p.error)return alert(p.error);if(page==='chat'||page==='dm'){input.value='';input.oninput()}show(page==='dm'?'dm':page==='edit'?'notes':'chat');return}
  if(action!=='syncFromST')return;
  if(scope!==p.cloudScope){$('#ncProfile')?.remove();drafts={};scope=p.cloudScope;input.value='';input.oninput();page='chat';waiting=false;draft={}}
- portrait(p.sourceAvatar,p.choice);
- if(basePeer.avatar!==p.charProfile.avatar)$('#ncProfile')?.remove();
+ portrait(p.sourceAvatar,p.choice,p.ins,p.charProfile.name,p.accounts.wx?.nick,p.accounts.ins?.nick);
+ if(basePeer.avatar!==p.charProfile.avatar||look?.dm!==p.look?.dm||look?.insNick!==p.look?.insNick||look?.handle!==p.look?.handle)$('#ncProfile')?.remove();
  stickers=p.stickers||[];me=p.userProfile;look=p.look;basePeer=p.charProfile;peer=basePeer;rows=p.cloudRows||[];
  if(!root.hidden&&['chat','notes','dm'].includes(page))show(page)
 };
